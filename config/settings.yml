@@ -1,0 +1,9 @@
+plugins:
+  discourse_excom_polls_board_group:
+    default: ""
+    type: group
+    client: false
+  discourse_excom_polls_secretary_group:
+    default: ""
+    type: group
+    client: false

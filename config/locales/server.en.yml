@@ -1,0 +1,4 @@
+en:
+  site_settings:
+    discourse_excom_polls_board_group: "Select the board group whose members may vote in every ExCom poll. This group also receives the motion's PMs. Configure once for the site; poll authors cannot override it. Changes apply to new polls."
+    discourse_excom_polls_secretary_group: "Select the corporate secretary group to include in every ExCom poll's PMs. Membership in this group does not grant a vote. Configure once for the site; poll authors cannot override it. Changes apply to new polls."
