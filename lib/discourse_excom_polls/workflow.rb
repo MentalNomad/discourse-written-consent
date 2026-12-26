@@ -4,19 +4,20 @@ require "digest"
 require "json"
 
 module DiscourseExcomPolls
-  # Domain prototype: no DB writes, PM sends or agenda mutations.
-  # The future Rails adapter must persist state + effects under a row lock.
+  # Pure transitions. Store serializes receipts, job decisions and effect delivery.
   class Workflow
     class InvalidCommand < StandardError; end
     CHOICES = {
       "approve" => "I approve", "disapprove" => "I do not approve",
       "abstain" => "I abstain", "object" => "I object",
     }.freeze
-    TERMINAL = %w[passed failed deferred needs_review].freeze
+    TERMINAL = %w[passed failed deferred cancelled needs_review].freeze
+    TIMING = { "cutoff" => "deadline", "clock" => "full_day", "notice_timeout" => "original_expiry" }.freeze
 
     def self.open(id:, topic_id:, motion:, eligible_user_ids:, secretary_user_ids:,
                   excom_group_id:, secretary_group_id:, opened_at:, calendar:,
-                  minimum_approvals: 0, notice_business_days: 10, early_object_option: false)
+                  minimum_approvals: 0, notice_business_days: 10, early_object_option: false,
+                  voting_months: 2, organization_label: "")
       roster = eligible_user_ids.sort
       unless roster.any? && roster.uniq == roster && roster.all? { |v| v.is_a?(Integer) && v.positive? }
         raise InvalidCommand, "A nonempty, unique electorate is required"
@@ -28,13 +29,16 @@ module DiscourseExcomPolls
       end
       unless [excom_group_id, secretary_group_id].all? { |v| v.is_a?(Integer) && v.positive? } &&
              excom_group_id != secretary_group_id
-        raise InvalidCommand, "Distinct ExCom and corporate secretary group IDs are required"
+        raise InvalidCommand, "Distinct board and secretary group IDs are required"
       end
       raise InvalidCommand, "Motion text is required" unless motion.is_a?(String) && !motion.strip.empty?
       unless minimum_approvals.is_a?(Integer) && minimum_approvals.between?(0, roster.length)
         raise InvalidCommand, "Invalid approval requirement"
       end
-      raise InvalidCommand, "Invalid notice period" unless notice_business_days.is_a?(Integer) && notice_business_days >= 10
+      unless notice_business_days.is_a?(Integer) && BusinessCalendar::NOTICE_DAYS.cover?(notice_business_days)
+        raise InvalidCommand, "Invalid notice period"
+      end
+      expiry = calendar.initial_close_at(opened_at, months: voting_months)
       new({
         "id" => id, "topic_id" => topic_id, "motion" => motion,
         "motion_sha256" => Digest::SHA256.hexdigest(motion), "eligible_user_ids" => roster,
@@ -43,9 +47,13 @@ module DiscourseExcomPolls
         "notice_policy" => "discourse_pm_and_generated_email_v1",
         "required_approvals" => [roster.length / 2 + 1, minimum_approvals].max,
         "notice_business_days" => notice_business_days, "calendar_id" => calendar.id,
+        "calendar" => calendar.snapshot, "organization_label" => organization_label,
+        "voting_months" => voting_months,
         "early_object_option" => early_object_option, "phase" => "voting",
-        "opened_at" => opened_at, "initial_close_at" => calendar.initial_close_at(opened_at),
-        "close_at" => calendar.initial_close_at(opened_at), "last_event_at" => opened_at,
+        **TIMING,
+        "notice_generation" => 0,
+        "opened_at" => opened_at, "initial_close_at" => expiry,
+        "close_at" => expiry, "last_event_at" => opened_at,
         "votes" => {}, "objections" => {}, "events" => [], "effects" => [],
       }, calendar: calendar)
     end
@@ -53,7 +61,21 @@ module DiscourseExcomPolls
     def initialize(state, calendar:)
       @state = JSON.parse(JSON.generate(state))
       @calendar = calendar
-      raise InvalidCommand, "Calendar changed; review the existing deadline" if @state["calendar_id"] != calendar.id
+      legacy_clock = @state["clock"] == "same_time" && @state["calendar_id"] == calendar.legacy_same_time_id
+      unless legacy_clock || @state["calendar_id"] == calendar.id
+        raise InvalidCommand, "Calendar changed; review the existing deadline"
+      end
+      # Preserve any deadline already announced in a previous staging exercise.
+      # A pending notice has no announced window and uses the original expiry.
+      unless terminal?
+        if legacy_clock && phase == "notice_open"
+          @state["cutoff"] = "deadline"
+        else
+          @state.merge!(TIMING)
+          @state["calendar_id"] = calendar.id
+        end
+        @state["close_at"] = @state["notice_due_at"] = @state.fetch("initial_close_at") if phase == "notice_pending"
+      end
     end
 
     def snapshot
@@ -68,6 +90,19 @@ module DiscourseExcomPolls
       CHOICES.keys.to_h { |key| [key, @state["votes"].values.count(key)] }
     end
 
+    def terminal?
+      TERMINAL.include?(phase)
+    end
+
+    def procedural_summary
+      { "procedural_objections" => @state["objections"].length,
+        "live_meeting_required" => @state["objections"].values.any? { |o| !o["pending_review"] } }
+    end
+
+    def ordinary_open?(at)
+      !terminal? && at < @state.fetch("close_at")
+    end
+
     def object_option_available?
       !TERMINAL.include?(phase) && (phase == "notice_open" || @state["early_object_option"])
     end
@@ -80,14 +115,16 @@ module DiscourseExcomPolls
         raise InvalidCommand, "The poll's objection option is not available yet" unless object_option_available?
         return record_objection(user_id: user_id, at: at, source: "poll")
       end
-      finalize_if_due(at: at)
-      return false if TERMINAL.include?(phase)
+      return false unless ordinary_open?(at)
       return true unless replace_vote(user_id, choice, at)
+      reconsider_majority(at)
       if phase == "voting" && @state["objections"].empty? && counts["approve"] >= @state["required_approvals"]
         @state["phase"] = "notice_pending"
         @state["majority_at"] = at
-        @state["close_at"] = nil
-        effect("passing_notice", "create_group_pm", "approval_count" => counts["approve"])
+        @state["notice_generation"] += 1
+        @state["notice_due_at"] = @state.fetch("initial_close_at")
+        effect("passing_notice_#{@state['notice_generation']}", "create_group_pm",
+               "generation" => @state["notice_generation"], "approval_count" => counts["approve"])
       end
       true
     end
@@ -97,12 +134,12 @@ module DiscourseExcomPolls
     def withdraw_vote(user_id:, at:)
       check_actor!(user_id)
       check_time!(at)
-      finalize_if_due(at: at)
-      return false if TERMINAL.include?(phase)
+      return false unless ordinary_open?(at)
       old = @state["votes"].delete(user_id.to_s)
       return true unless old
       revoke_approval(user_id, old, at, "withdrawal")
       event("vote_withdrawn", at, "user_id" => user_id, "previous" => old)
+      reconsider_majority(at)
       true
     end
 
@@ -116,6 +153,7 @@ module DiscourseExcomPolls
       unless notice_at.is_a?(Integer) && notice_at.between?(@state["majority_at"], at)
         raise InvalidCommand, "Invalid effective notice timestamp"
       end
+      return false if notice_at >= @state.fetch("notice_due_at") || @state["objections"].any?
       raise InvalidCommand, "A real PM thread identifier is required" unless pm_topic_id.is_a?(Integer) && pm_topic_id.positive?
       raise InvalidCommand, "A real notice post identifier is required" unless pm_post_id.is_a?(Integer) && pm_post_id.positive?
       @state["phase"] = "notice_open"
@@ -133,26 +171,33 @@ module DiscourseExcomPolls
       true
     end
 
-    # Separately received procedural objections remain recordable before the
-    # fourth option appears, and until actual finalization if a job runs late.
+    # Only server-admitted receipts determine timeliness. Independent objections
+    # are separate from changes to the current ballot.
     # A later substantive vote never erases an objection already received.
     def record_objection(user_id:, at:, source:)
       check_actor!(user_id)
       check_time!(at)
       return false if TERMINAL.include?(phase)
       raise InvalidCommand, "Objection source is required" if source.to_s.strip.empty?
-      replace_vote(user_id, "object", at) if source == "poll"
+      return false unless ordinary_open?(at)
+      if source == "poll"
+        raise InvalidCommand, "The objection option is unavailable" unless object_option_available?
+        replace_vote(user_id, "object", at)
+      end
       return true if @state["objections"].key?(user_id.to_s)
       @state["objections"][user_id.to_s] = { "at" => at, "source" => source }
       event("objection_received", at, "user_id" => user_id, "source" => source)
+      serial = @state["objections"].length
+      # A pending passing notice can no longer be issued once a meeting is required.
+      resume_voting(at) if phase == "notice_pending"
       recipients = (@state["eligible_user_ids"] + @state["secretary_user_ids"]).uniq.sort
-      effect("objection_notice_#{user_id}", "notify_objection_pm", { "objector_id" => user_id }, recipients)
+      effect("objection_notice_#{serial}", "notify_objection_pm", procedural_summary, recipients)
       effect("agenda_referral", "refer_to_next_meeting", {
         "method" => "secretary_pm",
-        "notification_key" => "excom:#{@state['id']}:objection_notice_#{user_id}",
+        "notification_key" => "excom:#{@state['id']}:objection_notice_#{serial}",
       }, recipients)
-      topic_announcement("topic_objection_#{user_id}", "objection_received",
-                         "received_at" => at, "live_meeting_required" => true)
+      topic_announcement("topic_objection_#{serial}", "objection_received",
+                         procedural_summary.merge("received_at" => at))
       true
     end
 
@@ -162,18 +207,42 @@ module DiscourseExcomPolls
       check_time!(at)
       return false if TERMINAL.include?(phase)
       if eligible_user_ids.sort != @state["eligible_user_ids"] || motion_sha256 != @state["motion_sha256"]
-        @state["phase"] = "needs_review"
-        @state["close_at"] = nil
-        event("basis_changed", at)
-        effect("basis_review", "notify_secretary", {}, @state["secretary_user_ids"], [@state["secretary_group_id"]])
+        review!(at, "basis_changed")
         return false
       end
       true
     end
 
+    def review!(at, reason)
+      check_time!(at)
+      return false if terminal?
+      @state["phase"] = "needs_review"
+      @state["close_at"] = nil
+      event(reason, at)
+      effect("basis_review", "notify_secretary", {}, @state["secretary_user_ids"], [@state["secretary_group_id"]])
+      true
+    end
+
+    def failed_notice?
+      return false unless phase == "notice_pending"
+      key = "excom:#{@state['id']}:passing_notice_#{@state['notice_generation']}"
+      delivery = @state.fetch("delivery", {})[key]
+      !!(delivery && delivery["attempts"].positive? && delivery["retry_at"] && !delivery["completed_at"])
+    end
+
+    def cancel_pending(at:, reason:, actor_id: nil)
+      check_time!(at)
+      return false unless phase == "notice_pending"
+      return false if reason == "authorized_cancellation" && !failed_notice?
+      @state["phase"] = "cancelled"
+      event("notice_cancelled", at, "reason" => reason, "actor_id" => actor_id)
+      finish(at)
+    end
+
     def finalize_if_due(at:)
       check_time!(at)
       return false if TERMINAL.include?(phase) || !@state["close_at"] || at < @state["close_at"]
+      return cancel_pending(at: at, reason: "notice_timeout") if phase == "notice_pending"
       @state["phase"] = if @state["objections"].any?
         "deferred"
       elsif phase == "notice_open" && counts["approve"] >= @state["required_approvals"]
@@ -181,17 +250,33 @@ module DiscourseExcomPolls
       else
         "failed"
       end
-      @state["finalized_at"] = at
-      event("finalized", at, "outcome" => phase, "counts" => counts)
-      effect("final_result", "post_outcome", "outcome" => phase, "counts" => counts,
-             "finalized_at" => at, "deadline_at" => @state["close_at"])
-      topic_announcement("topic_final_result", "motion_closed", "outcome" => phase,
-                         "counts" => counts, "finalized_at" => at, "deadline_at" => @state["close_at"],
-                         "notice_period_started" => !@state["notice_at"].nil?)
-      true
+      finish(at)
     end
 
     private
+
+    def finish(at)
+      @state["finalized_at"] = at
+      result = procedural_summary.merge("outcome" => phase, "counts" => counts,
+                                        "finalized_at" => at, "deadline_at" => @state["close_at"])
+      event("finalized", at, result)
+      effect("final_result", "post_outcome", result)
+      topic_announcement("topic_final_result", "motion_closed",
+                         result.merge("notice_period_started" => !@state["notice_at"].nil?))
+      true
+    end
+
+    def reconsider_majority(at)
+      return unless phase == "notice_pending" && counts["approve"] < @state["required_approvals"]
+      resume_voting(at)
+    end
+
+    def resume_voting(at)
+      @state["phase"] = "voting"
+      @state["close_at"] = @state["initial_close_at"]
+      @state.delete("notice_due_at")
+      event("notice_superseded", at)
+    end
 
     def replace_vote(user_id, choice, at)
       old = @state["votes"][user_id.to_s]
@@ -209,7 +294,7 @@ module DiscourseExcomPolls
     end
 
     def check_actor!(user_id)
-      raise InvalidCommand, "Only eligible ExCom members may vote or object" unless @state["eligible_user_ids"].include?(user_id)
+      raise InvalidCommand, "Only eligible board members may vote or object" unless @state["eligible_user_ids"].include?(user_id)
     end
 
     def check_time!(at)

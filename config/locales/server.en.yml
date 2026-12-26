@@ -1,4 +1,15 @@
 en:
   site_settings:
-    discourse_excom_polls_board_group: "Select the board group whose members may vote in every ExCom poll. This group also receives the motion's PMs. Configure once for the site; poll authors cannot override it. Changes apply to new polls."
-    discourse_excom_polls_secretary_group: "Select the corporate secretary group to include in every ExCom poll's PMs. Membership in this group does not grant a vote. Configure once for the site; poll authors cannot override it. Changes apply to new polls."
+    discourse_excom_polls_enabled: "Enable synthetic written consent exercises. This build cannot send forum messages or email."
+    discourse_excom_polls_synthetic_category_id: "Numeric ID of the isolated test category. Zero disables access."
+    discourse_excom_polls_board_group: "Select a custom group whose members may open and vote on new motions. The group receives simulated notices."
+    discourse_excom_polls_secretary_group: "Select a separate group for notices, delivery alerts and cancellation of a failed notice. Only board members can vote."
+    discourse_excom_polls_board_size: "Expected voting roster size. Zero blocks new motions. The board group must match this number exactly."
+    discourse_excom_polls_minimum_approvals: "Zero uses a strict majority of the full roster. A higher minimum can require more approvals, up to the board size."
+    discourse_excom_polls_voting_months: "Initial voting period in calendar months, from 1 to 36."
+    discourse_excom_polls_notice_business_days: "Full business days after simulated notice, from 1 to 365. Check your applicable rules before selecting a period."
+    discourse_excom_polls_early_object_option: "Permit objections before notice. A recorded objection prevents passage even if the ballot changes."
+    discourse_excom_polls_time_zone: "IANA time zone for new motions, for example Europe/Paris. The last notice day counts in full."
+    discourse_excom_polls_holiday_calendar: "Exclude weekends only (weekdays), or also apply the recurring Virginia holiday preset (virginia)."
+    discourse_excom_polls_extra_holidays: "Optional extra nonbusiness dates in the motion time zone. Enter comma-separated YYYY-MM-DD dates."
+    discourse_excom_polls_organization_label: "Optional single line of plain text up to 100 characters. Authorized users see this label on new motions and simulated notices. Use only fictional labels in exercises."

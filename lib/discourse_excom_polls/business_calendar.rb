@@ -5,34 +5,60 @@ require "digest"
 require "json"
 
 module DiscourseExcomPolls
-  # Calendar policy, not a legal conclusion about a particular notice.
+  # Calendar rules for synthetic motions.
   # Timezone conversion is injected so this can run without Rails.
   class BusinessCalendar
-    attr_reader :id
+    MONTHS = (1..36)
+    NOTICE_DAYS = (1..365)
+    PRESETS = { "weekdays" => "weekdays-v1", "virginia" => "va-holidays-v1" }.freeze
+    attr_reader :id, :legacy_same_time_id, :zone_id
 
-    def initialize(zone_id:, to_local:, from_local:, extra_holidays: [], end_of_day: false)
+    def initialize(zone_id:, to_local:, from_local:, holiday_calendar: "weekdays", extra_holidays: [])
+      raise ArgumentError, "Unknown calendar" unless PRESETS.key?(holiday_calendar)
+      @zone_id, @preset = zone_id, holiday_calendar
       @to_local, @from_local = to_local, from_local
-      @extra = extra_holidays.map { |d| Date.iso8601(d) }.uniq.sort
-      @end_of_day = end_of_day
+      @extra = extra_holidays.map do |d|
+        raise ArgumentError, "Expected YYYY-MM-DD" unless d.is_a?(String) && d.match?(/\A\d{4}-\d\d-\d\d\z/)
+        Date.iso8601(d)
+      end.uniq.sort
       @holiday_cache = {}
-      @id = Digest::SHA256.hexdigest(JSON.generate(["va-holidays-v1", zone_id, @extra.map(&:iso8601), end_of_day]))
+      basis = [PRESETS.fetch(@preset), zone_id, @extra.map(&:iso8601)]
+      @id = Digest::SHA256.hexdigest(JSON.generate(basis + [true]))
+      @legacy_same_time_id = Digest::SHA256.hexdigest(JSON.generate(basis + [false]))
     end
 
-    def self.for_rails(zone_id: "America/New_York", **options)
+    def snapshot
+      { "zone_id" => zone_id, "holiday_calendar" => @preset, "extra_holidays" => @extra.map(&:iso8601) }
+    end
+
+    def self.for_motion(state)
+      # The original exercise used this fixed calendar. The workflow also
+      # checks its stored ID, so a mismatched calendar cannot shift a cutoff.
+      saved = state.fetch("calendar") do
+        { "zone_id" => "America/New_York", "holiday_calendar" => "virginia", "extra_holidays" => [] }
+      end
+      for_rails(zone_id: saved.fetch("zone_id"), holiday_calendar: saved.fetch("holiday_calendar"),
+                extra_holidays: saved.fetch("extra_holidays"))
+    end
+
+    def self.for_rails(zone_id: "UTC", **options)
       zone = ActiveSupport::TimeZone[zone_id]
-      raise ArgumentError, "Unknown timezone" unless zone
+      unless zone && (zone_id == "UTC" || zone.tzinfo.identifier == zone_id)
+        raise ArgumentError, "Expected an IANA time zone"
+      end
       new(zone_id: zone_id, to_local: ->(at) { Time.at(at).in_time_zone(zone) },
           from_local: ->(*parts) { zone.local(*parts).to_i }, **options)
     end
 
-    def initial_close_at(opened_at)
+    def initial_close_at(opened_at, months: 2)
+      raise ArgumentError, "Invalid voting period" unless months.is_a?(Integer) && MONTHS.cover?(months)
       local = @to_local.call(opened_at)
-      target = Date.new(local.year, local.month, local.day) >> 2
+      target = Date.new(local.year, local.month, local.day) >> months
       @from_local.call(target.year, target.month, target.day, local.hour, local.min, local.sec)
     end
 
     def close_after_notice(notice_at, days: 10)
-      raise ArgumentError, "Notice period must be at least ten business days" unless days.is_a?(Integer) && days >= 10
+      raise ArgumentError, "Invalid notice period" unless days.is_a?(Integer) && NOTICE_DAYS.cover?(days)
       local = @to_local.call(notice_at)
       date = Date.new(local.year, local.month, local.day)
       remaining = days
@@ -40,16 +66,26 @@ module DiscourseExcomPolls
         date += 1
         remaining -= 1 if business_day?(date)
       end
-      if @end_of_day
-        date += 1
-        @from_local.call(date.year, date.month, date.day, 0, 0, 0)
-      else
-        @from_local.call(date.year, date.month, date.day, local.hour, local.min, local.sec)
+      # The entire last day counts. Increment the local date even if the
+      # following day is a weekend, then convert midnight using that day's zone.
+      date += 1
+      @from_local.call(date.year, date.month, date.day, 0, 0, 0)
+    end
+
+    def deadline_text(deadline)
+      midnight = @to_local.call(deadline)
+      # A retried announcement from a legacy test may have a non-midnight cutoff.
+      unless midnight.hour.zero? && midnight.min.zero? && midnight.sec.zero?
+        return "before #{midnight.strftime('%B %-d, %Y at %H:%M:%S')} #{zone_id}"
       end
+      final_date = @to_local.call(deadline - 1)
+      "through #{final_date.strftime('%B %-d, %Y')} (before midnight #{zone_id} at the start of " \
+        "#{midnight.strftime('%B %-d, %Y')})"
     end
 
     def business_day?(date)
-      !date.saturday? && !date.sunday? && !@extra.include?(date) && !holidays(date.year).include?(date)
+      return false if date.saturday? || date.sunday? || @extra.include?(date)
+      @preset == "weekdays" || !holidays(date.year).include?(date)
     end
 
     private

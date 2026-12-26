@@ -1,4 +1,10 @@
 plugins:
+  discourse_excom_polls_enabled:
+    default: false
+    client: true
+  discourse_excom_polls_synthetic_category_id:
+    default: 0
+    min: 0
   discourse_excom_polls_board_group:
     default: ""
     type: group
@@ -6,4 +12,42 @@ plugins:
   discourse_excom_polls_secretary_group:
     default: ""
     type: group
+    client: false
+  discourse_excom_polls_board_size:
+    default: 0
+    min: 0
+    client: false
+  discourse_excom_polls_minimum_approvals:
+    default: 0
+    min: 0
+    client: false
+  discourse_excom_polls_voting_months:
+    default: 2
+    min: 1
+    max: 36
+    client: false
+  discourse_excom_polls_notice_business_days:
+    default: 10
+    min: 1
+    max: 365
+    client: false
+  discourse_excom_polls_early_object_option:
+    default: false
+    client: false
+  discourse_excom_polls_time_zone:
+    default: "UTC"
+    client: false
+  discourse_excom_polls_holiday_calendar:
+    type: enum
+    default: "weekdays"
+    choices:
+      - weekdays
+      - virginia
+    client: false
+  discourse_excom_polls_extra_holidays:
+    default: ""
+    client: false
+  discourse_excom_polls_organization_label:
+    default: ""
+    max: 100
     client: false

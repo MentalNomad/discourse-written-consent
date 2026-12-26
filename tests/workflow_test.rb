@@ -25,7 +25,7 @@ def epoch(text)
 end
 def calendar(**options)
   DiscourseExcomPolls::BusinessCalendar.new(zone_id: "test-UTC", to_local: ->(at) { Time.at(at).utc },
-    from_local: ->(*parts) { Time.utc(*parts).to_i }, **options)
+    from_local: ->(*parts) { Time.utc(*parts).to_i }, holiday_calendar: "virginia", **options)
 end
 BASE = epoch("2026-11-13T12:00:00Z")
 def motion(**options)
@@ -53,14 +53,49 @@ test("threshold counts all five eligible members, not just ballots cast") do
   equal("voting", p.phase)
   equal([], p.snapshot["effects"])
 end
-test("the President and eight Directors require five approvals with all seats filled") do
-  p = motion(eligible_user_ids: (1..9).to_a, secretary_user_ids: [9])
-  equal(5, p.snapshot["required_approvals"])
-  (1..4).each { |id| p.cast_vote(user_id: id, choice: "approve", at: BASE + id) }
+test("odd-sized rosters need a majority of all seats and reach every voter once") do
+  [3, 7, 9, 13].each do |size|
+    roster = (1..size).to_a
+    p = motion(eligible_user_ids: roster, secretary_user_ids: [size])
+    threshold = size / 2 + 1
+    equal(threshold, p.snapshot["required_approvals"])
+    roster.first(threshold - 1).each { |id| p.cast_vote(user_id: id, choice: "approve", at: BASE + id) }
+    equal("voting", p.phase)
+    p.cast_vote(user_id: threshold, choice: "approve", at: BASE + threshold)
+    equal("notice_pending", p.phase)
+    equal(roster, p.snapshot["effects"][0]["recipient_user_ids"])
+  end
+end
+test("a shorter configured window still includes the full last business day") do
+  p = motion(voting_months: 1, notice_business_days: 1)
+  equal(epoch("2026-12-13T12:00:00Z"), p.snapshot["initial_close_at"])
+  notice(p)
+  equal(epoch("2026-11-17T00:00:00Z"), p.snapshot["close_at"])
+  assert(p.ordinary_open?(p.snapshot["close_at"] - 1))
+  assert(!p.ordinary_open?(p.snapshot["close_at"]))
+end
+test("weekday and recurring calendars remain distinct after a snapshot") do
+  plain = calendar(holiday_calendar: "weekdays")
+  equal(epoch("2026-11-28T00:00:00Z"), plain.close_after_notice(BASE))
+  equal("weekdays", motion(calendar: plain).snapshot.dig("calendar", "holiday_calendar"))
+  assert(plain.id != calendar.id)
+  rejected { DiscourseExcomPolls::Workflow.new(motion.snapshot, calendar: plain) }
+end
+test("closures are canonical dates and presets and periods must be valid") do
+  extra = calendar(extra_holidays: %w[2030-02-16 2030-01-31 2030-01-31])
+  equal(%w[2030-01-31 2030-02-16], extra.snapshot["extra_holidays"])
+  rejected { calendar(extra_holidays: ["20300216"]) }
+  rejected { calendar(extra_holidays: ["2030-02-29"]) }
+  rejected { calendar(holiday_calendar: "missing") }
+  rejected { motion(voting_months: 0) }
+  rejected { motion(voting_months: 37) }
+  rejected { motion(notice_business_days: 366) }
+end
+test("a configured floor cannot lower a strict majority of an even roster") do
+  p = motion(eligible_user_ids: (1..6).to_a, minimum_approvals: 1)
+  equal(4, p.snapshot["required_approvals"])
+  majority(p)
   equal("voting", p.phase)
-  p.cast_vote(user_id: 5, choice: "approve", at: BASE + 5)
-  equal("notice_pending", p.phase)
-  equal((1..9).to_a, p.snapshot["effects"][0]["recipient_user_ids"])
 end
 test("outsiders and invalid options cannot change state") do
   p = motion; original = p.snapshot
@@ -71,7 +106,7 @@ end
 test("majority queues one provisional notice and waits for effective notice") do
   p = motion; majority(p)
   equal("notice_pending", p.phase)
-  assert(!p.snapshot["close_at"])
+  equal(p.snapshot["initial_close_at"], p.snapshot["close_at"])
   p.cast_vote(user_id: 4, choice: "approve", at: BASE + 4)
   equal(1, p.snapshot["effects"].count { |e| e["kind"] == "create_group_pm" })
   equal([1, 2, 3, 4, 5], p.snapshot["effects"][0]["recipient_user_ids"])
@@ -79,11 +114,12 @@ test("majority queues one provisional notice and waits for effective notice") do
 end
 test("failed notice delivery cannot create a passing outcome") do
   p = motion; majority(p)
-  assert(!p.finalize_if_due(at: BASE + 100 * 86400))
-  equal("notice_pending", p.phase)
+  assert(p.finalize_if_due(at: BASE + 100 * 86400))
+  equal("cancelled", p.phase)
+  assert(!p.notice_given(at: BASE + 100 * 86400, notice_at: BASE + 4, pm_topic_id: 88, pm_post_id: 101))
 end
 test("ten business days exclude Thanksgiving and the following Friday") do
-  equal(epoch("2026-12-01T12:00:00Z"), calendar.close_after_notice(BASE))
+  equal(epoch("2026-12-02T00:00:00Z"), calendar.close_after_notice(BASE))
 end
 test("holiday calendar includes Election Day, observed New Year and Juneteenth") do
   ["2026-11-03", "2027-12-31", "2027-06-18"].each { |d| assert(!calendar.business_day?(Date.iso8601(d)), d) }
@@ -101,17 +137,17 @@ test("future years compute the complete weekday holiday set including leap-year 
     equal(dates.map { |d| "#{year}-#{d}" }, actual.map(&:iso8601))
   end
 end
-test("extra holidays and an optional end-of-day policy affect the saved calendar identity") do
+test("extra holidays shift the last permitted business day and affect the saved calendar identity") do
   c = calendar(extra_holidays: ["2026-11-16"])
-  equal(epoch("2026-12-02T12:00:00Z"), c.close_after_notice(BASE))
-  equal(epoch("2026-12-02T00:00:00Z"), calendar(end_of_day: true).close_after_notice(BASE))
+  equal(epoch("2026-12-03T00:00:00Z"), c.close_after_notice(BASE))
+  equal(epoch("2026-12-02T00:00:00Z"), calendar.close_after_notice(BASE))
   assert(c.id != calendar.id)
 end
 test("local-clock conversion is reapplied after crossing a DST change") do
   boundary = epoch("2027-03-14T07:00:00Z")
   c = DiscourseExcomPolls::BusinessCalendar.new(zone_id: "test-March-2027-NY", to_local: ->(at) { Time.at(at - (at >= boundary ? 4 : 5) * 3600).utc },
     from_local: ->(y, m, d, h, min, sec) { Time.utc(y, m, d, h, min, sec).to_i + (Date.new(y,m,d) >= Date.new(2027,3,14) ? 4 : 5) * 3600 })
-  equal(epoch("2027-03-19T12:00:00Z"), c.close_after_notice(epoch("2027-03-05T13:00:00Z")))
+  equal(epoch("2027-03-20T04:00:00Z"), c.close_after_notice(epoch("2027-03-05T13:00:00Z")))
 end
 test("notice acknowledgement opens the objection option and records the PM thread") do
   p = motion
@@ -119,7 +155,7 @@ test("notice acknowledgement opens the objection option and records the PM threa
   majority(p); assert(!p.object_option_available?)
   p.notice_given(at: BASE + 4, notice_at: BASE + 4, pm_topic_id: 88, pm_post_id: 101)
   assert(p.object_option_available?)
-  equal(epoch("2026-12-01T12:00:04Z"), p.snapshot["close_at"])
+  equal(epoch("2026-12-02T00:00:00Z"), p.snapshot["close_at"])
   equal(88, p.snapshot["pm_topic_id"])
   equal(101, p.snapshot["notice_post_id"])
 end
@@ -133,7 +169,7 @@ test("delayed acknowledgement retains the actual effective notice time") do
   p = motion; majority(p)
   p.cast_vote(user_id: 4, choice: "approve", at: BASE + 20)
   p.notice_given(at: BASE + 30, notice_at: BASE + 10, pm_topic_id: 88, pm_post_id: 101)
-  equal(epoch("2026-12-01T12:00:10Z"), p.snapshot["close_at"])
+  equal(epoch("2026-12-02T00:00:00Z"), p.snapshot["close_at"])
   event = p.snapshot["events"].find { |e| e["kind"] == "notice_given" }
   equal(BASE + 10, event["notice_at"])
   equal(BASE + 30, event["at"])
@@ -171,12 +207,12 @@ test("an objection immediately queues agenda referral and ultimately prevents pa
   equal("deferred", p.phase)
 end
 test("objection PM includes every board member and a non-voting secretary without granting a vote") do
-  p = motion(eligible_user_ids: (1..9).to_a, secretary_user_ids: [99])
+  p = motion(eligible_user_ids: (1..8).to_a, secretary_user_ids: [99])
   (1..5).each { |id| p.cast_vote(user_id: id, choice: "approve", at: BASE + id) }
   p.notice_given(at: BASE + 6, notice_at: BASE + 6, pm_topic_id: 88, pm_post_id: 101)
-  p.cast_vote(user_id: 9, choice: "object", at: BASE + 7)
+  p.cast_vote(user_id: 8, choice: "object", at: BASE + 7)
   pm = p.snapshot["effects"].find { |e| e["kind"] == "notify_objection_pm" }
-  equal((1..9).to_a + [99], pm["recipient_user_ids"])
+  equal((1..8).to_a + [99], pm["recipient_user_ids"])
   equal([10, 11], pm["recipient_group_ids"])
   equal(88, pm["pm_topic_id"])
   referral = p.snapshot["effects"].find { |e| e["kind"] == "refer_to_next_meeting" }
@@ -234,11 +270,13 @@ test("notice period can extend beyond the original two-month expiry") do
   assert(!p.finalize_if_due(at: expiry))
   equal("notice_open", p.phase)
 end
-test("a late closing job cannot ignore an objection received before actual finalization") do
-  p = motion; notice(p); deadline = p.snapshot["close_at"]
-  p.record_objection(user_id: 5, at: deadline + 10, source: "secretary")
-  p.finalize_if_due(at: deadline + 20)
-  equal("deferred", p.phase)
+test("independent objections also require a receipt strictly before the announced deadline") do
+  [-1, 0, 10].each do |offset|
+    p = motion; notice(p); deadline = p.snapshot["close_at"]
+    equal(offset.negative?, p.record_objection(user_id: 5, at: deadline + offset, source: "secretary"))
+    p.finalize_if_due(at: deadline + 20)
+    equal(offset.negative? ? "deferred" : "passed", p.phase)
+  end
 end
 test("expiry without majority fails and creates an outcome notification") do
   p = motion
@@ -249,6 +287,8 @@ end
 test("ordinary votes at the deadline cannot change the result") do
   p = motion; notice(p)
   assert(!p.cast_vote(user_id: 3, choice: "disapprove", at: p.snapshot["close_at"]))
+  equal("notice_open", p.phase)
+  p.finalize_if_due(at: p.snapshot["close_at"])
   equal("passed", p.phase)
 end
 test("electorate or wording changes suspend automatic passage") do
@@ -273,7 +313,7 @@ test("persisted workflow reload retains deadline, objection and idempotency keys
   equal("deferred", restored.phase)
 end
 test("invalid periods, backwards timestamps and altered calendar are rejected") do
-  rejected { motion(notice_business_days: 9) }
+  rejected { motion(notice_business_days: 0) }
   rejected { motion(minimum_approvals: 9) }
   p = motion; majority(p)
   rejected { p.cast_vote(user_id: 4, choice: "approve", at: BASE) }
@@ -315,6 +355,8 @@ end
 test("withdrawal at or after the deadline cannot change a final result") do
   p = motion; notice(p); deadline = p.snapshot["close_at"]
   assert(!p.withdraw_vote(user_id: 3, at: deadline))
+  equal("notice_open", p.phase)
+  p.finalize_if_due(at: deadline)
   equal("passed", p.phase)
   equal(3, p.counts["approve"])
   assert(!p.withdraw_vote(user_id: 3, at: deadline + 1))
@@ -454,4 +496,102 @@ test("topic announcement payloads exclude private PM links, recipient rosters an
       assert(!post.key?(key), "Private field #{key} leaked into topic announcement")
     end
   end
+end
+
+test("a delayed worker gives no extra time to withdraw, vote or object") do
+  [:withdraw, :vote].each do |action|
+    p = motion; notice(p)
+    cutoff = p.snapshot["close_at"]
+    result = action == :withdraw ? p.withdraw_vote(user_id: 1, at: cutoff) :
+      p.cast_vote(user_id: 3, choice: "abstain", at: cutoff)
+    assert(!result)
+    assert(!p.cast_vote(user_id: 1, choice: "object", at: cutoff + 1))
+    equal(3, p.counts["approve"])
+    equal(0, p.counts["object"])
+    p.finalize_if_due(at: cutoff + 2)
+    equal("passed", p.phase)
+  end
+end
+test("strict cutoff is exclusive and independent of when the close worker runs") do
+  [-1, 0, 1].each do |offset|
+    p = motion; notice(p)
+    cutoff = p.snapshot["close_at"]
+    equal(offset.negative?, p.cast_vote(user_id: 5, choice: "object", at: cutoff + offset))
+    p.finalize_if_due(at: cutoff + 100)
+    equal(offset.negative? ? "deferred" : "passed", p.phase)
+  end
+end
+test("an untimely objection does not change a ballot, trigger a referral or generate notices") do
+  p = motion; notice(p); before = p.snapshot
+  assert(!p.cast_vote(user_id: 1, choice: "object", at: before["close_at"]))
+  equal(before, p.snapshot)
+end
+test("failed notice retries continue beyond 24 hours and cancel at the original two-month expiry") do
+  p = motion; majority(p)
+  cutoff = p.snapshot["initial_close_at"]
+  assert(!p.finalize_if_due(at: BASE + 3 + 86400))
+  assert(!p.finalize_if_due(at: cutoff - 1))
+  equal("notice_pending", p.phase)
+  equal(cutoff, p.snapshot["close_at"])
+  assert(!p.notice_given(at: cutoff, notice_at: cutoff, pm_topic_id: 88, pm_post_id: 101))
+  p.finalize_if_due(at: cutoff)
+  equal("cancelled", p.phase)
+end
+test("a superseded pending majority cannot reuse a stale notice request") do
+  p = motion; majority(p)
+  p.withdraw_vote(user_id: 1, at: BASE + 4)
+  equal("voting", p.phase)
+  assert(!p.notice_given(at: BASE + 5, notice_at: BASE + 5, pm_topic_id: 1, pm_post_id: 2))
+  p.cast_vote(user_id: 4, choice: "approve", at: BASE + 6)
+  equal(2, p.snapshot["notice_generation"])
+  equal("notice_pending", p.phase)
+end
+test("an independent objection while awaiting notice prevents a stale passing PM") do
+  p = motion; majority(p)
+  p.record_objection(user_id: 4, at: BASE + 4, source: "secretary")
+  equal("voting", p.phase)
+  assert(!p.notice_given(at: BASE + 5, notice_at: BASE + 5, pm_topic_id: 1, pm_post_id: 2))
+  p.finalize_if_due(at: p.snapshot["initial_close_at"])
+  equal("deferred", p.phase)
+end
+test("outcome and topic preserve procedural counts when objection ballot is cleared") do
+  p = motion; notice(p)
+  p.cast_vote(user_id: 5, choice: "object", at: BASE + 5)
+  p.withdraw_vote(user_id: 5, at: BASE + 6)
+  p.finalize_if_due(at: p.snapshot["close_at"])
+  results = p.snapshot["effects"].select { |e| e["outcome"] }
+  equal(2, results.size)
+  results.each do |e|
+    equal(0, e["counts"]["object"])
+    equal(1, e["procedural_objections"])
+    assert(e["live_meeting_required"])
+    equal("deferred", e["outcome"])
+  end
+end
+test("a secretary cannot cancel a notice before its first failed attempt") do
+  p = motion; majority(p)
+  assert(!p.failed_notice?)
+  assert(!p.cancel_pending(at: BASE + 5, reason: "authorized_cancellation", actor_id: 5))
+  equal("notice_pending", p.phase)
+end
+test("an older exercise keeps its published deadline and disallows a late objection") do
+  p = motion; notice(p)
+  old_deadline = epoch("2026-12-01T12:00:04Z")
+  prior = p.snapshot.merge("clock" => "same_time", "calendar_id" => calendar.legacy_same_time_id,
+                           "cutoff" => "finalization", "close_at" => old_deadline)
+  restored = DiscourseExcomPolls::Workflow.new(prior, calendar: calendar)
+  equal(old_deadline, restored.snapshot["close_at"])
+  assert(!restored.cast_vote(user_id: 1, choice: "object", at: old_deadline))
+  restored.finalize_if_due(at: old_deadline + 600)
+  equal("passed", restored.phase)
+end
+test("restoring a previous pending exercise replaces its short timeout with the original expiry") do
+  p = motion; majority(p)
+  prior = p.snapshot.merge("clock" => "same_time", "calendar_id" => calendar.legacy_same_time_id,
+                           "notice_timeout" => "24h", "close_at" => BASE + 86_403, "notice_due_at" => BASE + 86_403)
+  restored = DiscourseExcomPolls::Workflow.new(prior, calendar: calendar)
+  equal(p.snapshot["initial_close_at"], restored.snapshot["close_at"])
+  assert(!restored.finalize_if_due(at: BASE + 86_404))
+  assert(restored.notice_given(at: BASE + 90_000, notice_at: BASE + 90_000, pm_topic_id: 88, pm_post_id: 101))
+  equal(epoch("2026-12-02T00:00:00Z"), restored.snapshot["close_at"])
 end
