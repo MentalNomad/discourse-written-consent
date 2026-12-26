@@ -1,8 +1,8 @@
 {
   "name": "discourse-excom-polls",
-  "version": "0.0.1-design",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node scripts/test-ruby.mjs" },
+  "scripts": { "test": "node scripts/test-ruby.mjs && node --test tests/ui.test.mjs" },
   "devDependencies": { "@ruby/3.4-wasm-wasi": "2.10.1" }
 }
